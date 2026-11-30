@@ -94,7 +94,8 @@ public:
 
     Q_INVOKABLE int addMeasurement(int item, int sheet, const QVariantList &points);
     Q_INVOKABLE void removeMeasurement(int id);
-    Q_INVOKABLE void setPoints(int id, const QVariantList &points);
+    // False when the new shape isn't a measurement of that kind.
+    Q_INVOKABLE bool setPoints(int id, const QVariantList &points);
     // Moves a measurement to another item of the same kind.
     Q_INVOKABLE void setMeasurementItem(int id, int item);
     // {id, item, sheet, kind, points, text}, or empty when there is none.
@@ -167,6 +168,9 @@ signals:
 private:
     void commit(const QJsonObject &before);
     void save();
+    // Hiding is a view change, not an undo step, so undo restores everything
+    // else and leaves what is showing as it was.
+    void keepVisibility(const QHash<int, bool> &visibility);
     void touch();
     Measurement *findMeasurement(int id);
     TakeoffItem *findItem(int id);

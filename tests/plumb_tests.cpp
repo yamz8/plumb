@@ -1,3 +1,4 @@
+#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -153,6 +154,7 @@ private slots:
         QCOMPARE(Takeoff::parseLength("12' 6", "ft"), 12.5);
         QCOMPARE(Takeoff::parseLength("12 ft 6 in", "ft"), 12.5);
         QCOMPARE(Takeoff::parseLength("12’-6”", "ft"), 12.5);
+        QCOMPARE(Takeoff::parseLength("12'–6\"", "ft"), 12.5);
         QCOMPARE(Takeoff::parseLength("6/0\"", "ft"), -1.0);
         QCOMPARE(Takeoff::parseLength("12-6", "ft"), -1.0);
 
@@ -337,9 +339,10 @@ private slots:
         QCOMPARE(takeoff.scaleLabel(1), QString("1/4\" = 1'-0\""));
         QVERIFY(!takeoff.hasScale(0));
         QVERIFY(qAbs(takeoff.quantity(wall) - 3 * 0.3048) < 1e-9);
-        // Nothing to undo in what was loaded, and nothing unexported yet.
+        // Nothing to undo in what was loaded. The quantities were never exported,
+        // and that follows the file.
         QVERIFY(!takeoff.canUndo());
-        QVERIFY(!takeoff.unexported());
+        QVERIFY(takeoff.unexported());
     }
 
     void anUnreadableTakeoffIsSetAside()
@@ -406,7 +409,9 @@ private slots:
         QVERIFY(!takeoff.unexported());
         QFile csv(dir.filePath("out.csv"));
         QVERIFY(csv.open(QIODevice::ReadOnly));
-        QVERIFY(csv.readAll().startsWith("Item,Kind,Sheet"));
+        const QByteArray written = csv.readAll();
+        QVERIFY(written.startsWith("\xEF\xBB\xBF"));
+        QVERIFY(written.contains("Item,Kind,Sheet"));
         // Somewhere it can't write.
         QVERIFY(!takeoff.exportCsv(dir.filePath("missing/out.csv"), {"A-101"}, &error));
         QVERIFY(error.contains("missing/out.csv"));
@@ -454,12 +459,101 @@ private slots:
         const QImage tile = backend.render(QString("%1/0/4000x2600/512,512,256,128").arg(backend.generation()), {});
         QCOMPARE(tile.size(), QSize(256, 128));
         QVERIFY(backend.render("nonsense", {}).isNull());
+        // A render requested for the previous drawing must not paint this one.
+        QVERIFY(backend.render(QString("%1/0").arg(backend.generation() + 3), QSize(40, 40)).isNull());
 
         // A file that isn't a PDF leaves the open one alone.
         write(dir.filePath("bad.pdf"), "not a pdf");
         QVERIFY(!backend.load(QUrl::fromLocalFile(dir.filePath("bad.pdf"))));
         QCOMPARE(backend.sheetCount(), 3);
         QVERIFY(!backend.error().isEmpty());
+    }
+
+    void annotationsAreDrawn()
+    {
+        QTemporaryDir dir;
+        Backend backend;
+        QVERIFY(backend.load(QUrl::fromLocalFile(writeAnnotated(dir.filePath("mark.pdf")))));
+        const QImage image = backend.render(QString("%1/0").arg(backend.generation()), QSize(100, 100));
+        QVERIFY(!image.isNull());
+        int reds = 0;
+        for (int y = 0; y < image.height(); y += 2)
+            for (int x = 0; x < image.width(); x += 2) {
+                const QColor color = image.pixelColor(x, y);
+                reds += color.red() > 180 && color.green() < 80;
+            }
+        QVERIFY(reds > 100);
+    }
+
+    void undoKeepsWhatIsHiddenAndUnitsAreTheirOwnStep()
+    {
+        QTemporaryDir dir;
+        Takeoff takeoff(dir.path());
+        QVERIFY(takeoff.open(writeSet(dir.filePath("set.pdf"), 1), 1));
+        const QString initial = takeoff.units();
+        const int wall = takeoff.addItem("Wall", "length");
+        QVERIFY(takeoff.addMeasurement(wall, 0, points({{0, 0}, {40, 0}})) > 0);
+        takeoff.setItemVisible(wall, false);
+        takeoff.setUnits(initial == "metric" ? "imperial" : "metric");
+        QCOMPARE(takeoff.units(), QString(initial == "metric" ? "imperial" : "metric"));
+
+        takeoff.undo();
+        QCOMPARE(takeoff.units(), initial);
+        QVERIFY(!takeoff.itemInfo(wall)["visible"].toBool());
+        QCOMPARE(takeoff.measurementTotal(), 1);
+
+        takeoff.undo();
+        QCOMPARE(takeoff.measurementTotal(), 0);
+        QVERIFY(!takeoff.itemInfo(wall)["visible"].toBool());
+    }
+
+    void unexportedFollowsTheFileAndColorDoesNotCount()
+    {
+        QTemporaryDir dir;
+        const QString pdf = writeSet(dir.filePath("set.pdf"), 1);
+        {
+            Takeoff takeoff(dir.path());
+            QVERIFY(takeoff.open(pdf, 1));
+            const int doors = takeoff.addItem("Doors", "count");
+            takeoff.addMeasurement(doors, 0, points({{1, 1}}));
+            QVERIFY(takeoff.unexported());
+        }
+        Takeoff again(dir.path());
+        QVERIFY(again.open(pdf, 1));
+        QVERIFY(again.unexported());
+        const int doors = again.itemList().first().id;
+        QString error;
+        QVERIFY(again.exportCsv(dir.filePath("out.csv"), {"A-101"}, &error));
+        QVERIFY(!again.unexported());
+
+        Takeoff exported(dir.path());
+        QVERIFY(exported.open(pdf, 1));
+        QVERIFY(!exported.unexported());
+        exported.updateItem(doors, "Doors", "count", "#E5484D");
+        QVERIFY(!exported.unexported());
+        exported.updateItem(doors, "Windows", "count", "#E5484D");
+        QVERIFY(exported.unexported());
+    }
+
+    void exportJobWillNotOverwriteTheDrawing()
+    {
+        QTemporaryDir dir;
+        FakePicker picker;
+        Backend backend(&picker);
+        Takeoff takeoff(dir.path());
+        ExportJob job(&backend, &takeoff, &picker);
+        QSignalSpy failed(&job, &ExportJob::failed);
+        const QString pdf = writeSet(dir.filePath("set.pdf"), 1);
+        QVERIFY(backend.load(QUrl::fromLocalFile(pdf)));
+        QVERIFY(takeoff.open(backend.filePath(), 1));
+        takeoff.addMeasurement(takeoff.addItem("Doors", "count"), 0, points({{1, 1}}));
+        QVERIFY(QFile::link(pdf, dir.filePath("quantities.csv")));
+        const QByteArray before = read(pdf);
+        picker.next = QUrl::fromLocalFile(dir.filePath("quantities.csv"));
+        job.start();
+        QCOMPARE(failed.size(), 1);
+        QVERIFY(failed.first().first().toString().contains("never changed"));
+        QCOMPARE(read(pdf), before);
     }
 
     void commandLineReportsAndExports()
@@ -588,6 +682,32 @@ private:
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.write(contents);
+    }
+
+    // A white page with a red square that exists only as an annotation.
+    static QString writeAnnotated(const QString &path)
+    {
+        const QByteArray content = "1 1 1 rg 0 0 200 200 re f\n";
+        const QByteArray objects[] = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [5 0 R] /Resources << >> >>",
+            QByteArray("<< /Length ") + QByteArray::number(content.size()) + " >>\nstream\n" + content + "endstream",
+            "<< /Type /Annot /Subtype /Square /Rect [30 30 170 170] /C [1 0 0] /IC [1 0 0] /BS << /W 12 /S /S >> /Border [0 0 12] /F 4 >>",
+        };
+        QByteArray pdf = "%PDF-1.4\n";
+        QVector<int> offsets;
+        for (int i = 0; i < 5; ++i) {
+            offsets.append(pdf.size());
+            pdf += QByteArray::number(i + 1) + " 0 obj\n" + objects[i] + "\nendobj\n";
+        }
+        const int xref = pdf.size();
+        pdf += "xref\n0 6\n0000000000 65535 f \n";
+        for (int offset : offsets)
+            pdf += QString("%1 00000 n \n").arg(offset, 10, 10, QChar('0')).toLatin1();
+        pdf += "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n";
+        write(path, pdf);
+        return path;
     }
 
     // A landscape drawing with a numbered box on each sheet.

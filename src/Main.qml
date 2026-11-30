@@ -21,6 +21,7 @@ ApplicationWindow {
     readonly property bool hasDrawing: backend.sheetCount > 0
     // Letters type into fields while a dialog is up, rather than act.
     readonly property bool keysEnabled: hasDrawing && !itemDialog.visible && !scaleDialog.visible && !quitDialog.visible
+        && !passwordDialog.visible && !helpVisible && !itemBox.popup.visible && !items.menuOpen
 
     // "select", "measure" or "calibrate", and the item clicks measure.
     property string tool: "select"
@@ -140,6 +141,20 @@ ApplicationWindow {
             win.showNotice(qsTr("Exported %1").arg(path.substring(path.lastIndexOf("/") + 1)))
         }
     }
+    Connections {
+        target: backend
+        function onPasswordRequired() {
+            // A wrong password closes the dialog as it accepts; reopen after that.
+            const fresh = !passwordDialog.visible
+            Qt.callLater(() => {
+                if (fresh)
+                    passwordField.text = ""
+                passwordDialog.open()
+                passwordField.forceActiveFocus()
+                passwordField.selectAll()
+            })
+        }
+    }
 
     Timer {
         id: noticeTimer
@@ -147,9 +162,24 @@ ApplicationWindow {
         onTriggered: win.notice = ""
     }
 
-    Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
-    Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; enabled: !itemDialog.visible && !scaleDialog.visible; onActivated: win.quit() }
-    Shortcut { sequences: ["O", StandardKey.Open]; context: Qt.ApplicationShortcut; enabled: !itemDialog.visible && !scaleDialog.visible; onActivated: backend.openDrawing() }
+    Shortcut {
+        sequence: "?"
+        context: Qt.ApplicationShortcut
+        enabled: !itemDialog.visible && !scaleDialog.visible && !quitDialog.visible && !passwordDialog.visible
+        onActivated: win.helpVisible = !win.helpVisible
+    }
+    Shortcut {
+        sequence: "Q"
+        context: Qt.ApplicationShortcut
+        enabled: !itemDialog.visible && !scaleDialog.visible && !passwordDialog.visible && !win.helpVisible
+        onActivated: win.quit()
+    }
+    Shortcut {
+        sequences: ["O", StandardKey.Open]
+        context: Qt.ApplicationShortcut
+        enabled: !itemDialog.visible && !scaleDialog.visible && !passwordDialog.visible && !win.helpVisible
+        onActivated: backend.openDrawing()
+    }
     Shortcut { sequence: "S"; context: Qt.ApplicationShortcut; enabled: win.keysEnabled; onActivated: scaleDialog.pick(0) }
     Shortcut { sequence: "Shift+S"; context: Qt.ApplicationShortcut; enabled: win.keysEnabled; onActivated: win.pickTool("calibrate") }
     Shortcut { sequence: "N"; context: Qt.ApplicationShortcut; enabled: win.keysEnabled; onActivated: itemDialog.create() }
@@ -185,7 +215,7 @@ ApplicationWindow {
         sequence: "Backspace"
         context: Qt.ApplicationShortcut
         enabled: win.keysEnabled
-        onActivated: viewer.drafting ? viewer.removeLastCorner() : win.deleteSelected()
+        onActivated: viewer.removeLastCorner()
     }
     Shortcut { sequences: [StandardKey.Delete]; context: Qt.ApplicationShortcut; enabled: win.keysEnabled; onActivated: win.deleteSelected() }
     Shortcut { sequences: ["J", "PgDown"]; context: Qt.ApplicationShortcut; enabled: win.keysEnabled; onActivated: backend.nextSheet() }
@@ -212,7 +242,7 @@ ApplicationWindow {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
         // Open dialogs close themselves on Escape.
-        enabled: !itemDialog.visible && !scaleDialog.visible && !quitDialog.visible
+        enabled: !itemDialog.visible && !scaleDialog.visible && !quitDialog.visible && !passwordDialog.visible
         onActivated: {
             if (win.helpVisible)
                 win.helpVisible = false
@@ -584,6 +614,7 @@ ApplicationWindow {
                 }
 
                 ItemPanel {
+                    id: items
                     visible: win.hasDrawing
                     Layout.preferredWidth: 400
                     Layout.fillHeight: true
@@ -673,6 +704,53 @@ ApplicationWindow {
             onCreated: (id) => {
                 win.activeItem = id
                 win.pickTool("measure")
+            }
+        }
+
+        Dialog {
+            id: passwordDialog
+            title: qsTr("Password required")
+            modal: true
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 40, 420)
+            standardButtons: Dialog.Ok | Dialog.Cancel
+            Material.roundedScale: theme.radius
+            Material.background: "#17171a"
+            background: Rectangle {
+                color: "#17171a"
+                radius: Math.min(8, theme.radius)
+                border.color: "#2a2a30"
+            }
+            Overlay.modal: Rectangle { color: "#99000000" }
+            onOpened: {
+                passwordField.forceActiveFocus()
+                passwordField.selectAll()
+            }
+            onAccepted: {
+                if (passwordField.text === "") {
+                    Qt.callLater(passwordDialog.open)
+                    return
+                }
+                backend.unlock(passwordField.text)
+            }
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 12
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("This drawing is password protected.")
+                    color: "#b8b8c0"
+                    wrapMode: Text.Wrap
+                }
+                TextField {
+                    id: passwordField
+                    Layout.fillWidth: true
+                    echoMode: TextInput.Password
+                    placeholderText: qsTr("Password")
+                    onAccepted: passwordDialog.accept()
+                }
             }
         }
 
