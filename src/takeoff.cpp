@@ -120,9 +120,11 @@ bool Takeoff::open(const QString &pdfPath, int sheetCount) {
 void Takeoff::setUnits(const QString &units) {
     if ((units != "imperial" && units != "metric") || (units == m_units && m_unitsChosen))
         return;
+    // Its own undo step, so undoing a measurement doesn't also snap the units back.
+    const QJsonObject before = toJson();
     m_units = units;
     m_unitsChosen = true;
-    touch();
+    commit(before);
 }
 
 const TakeoffItem *Takeoff::item(int id) const {
@@ -224,6 +226,15 @@ void Takeoff::updateItem(int id, const QString &name, const QString &kind, const
     const QColor nextColor = QColor(color).isValid() ? QColor(color) : found->color;
     if ((trimmed.isEmpty() || trimmed == found->name) && nextKind == found->kind && nextColor == found->color)
         return;
+    // A color doesn't appear in the CSV, so it shouldn't nag to export again.
+    const bool quantitiesChanged = (!trimmed.isEmpty() && trimmed != found->name) || nextKind != found->kind;
+    if (!quantitiesChanged) {
+        found->color = nextColor;
+        ++m_revision;
+        save();
+        emit changed();
+        return;
+    }
     const QJsonObject before = toJson();
     if (!trimmed.isEmpty())
         found->name = trimmed;
@@ -305,17 +316,18 @@ void Takeoff::removeMeasurement(int id) {
     commit(before);
 }
 
-void Takeoff::setPoints(int id, const QVariantList &list) {
+bool Takeoff::setPoints(int id, const QVariantList &list) {
     Measurement *found = findMeasurement(id);
     const QVector<QPointF> points = toPoints(list);
     if (!found || points == found->points)
-        return;
+        return found && points == found->points;
     const TakeoffItem *owner = item(found->item);
     if (!owner || !validPoints(owner->kind, points))
-        return;
+        return false;
     const QJsonObject before = toJson();
     found->points = points;
     commit(before);
+    return true;
 }
 
 void Takeoff::setMeasurementItem(int id, int itemId) {
@@ -538,19 +550,33 @@ QString Takeoff::formatPoints(int sheet, const QString &kind, const QVariantList
     return formatQuantity(kind, toDisplay(kind, polygonArea(points) * perPoint * perPoint));
 }
 
+void Takeoff::keepVisibility(const QHash<int, bool> &visibility) {
+    for (TakeoffItem &item : m_items)
+        if (visibility.contains(item.id))
+            item.visible = visibility.value(item.id);
+}
+
 void Takeoff::undo() {
     if (m_undo.isEmpty())
         return;
+    QHash<int, bool> visibility;
+    for (const TakeoffItem &item : m_items)
+        visibility.insert(item.id, item.visible);
     m_redo.append(toJson());
     fromJson(m_undo.takeLast());
+    keepVisibility(visibility);
     touch();
 }
 
 void Takeoff::redo() {
     if (m_redo.isEmpty())
         return;
+    QHash<int, bool> visibility;
+    for (const TakeoffItem &item : m_items)
+        visibility.insert(item.id, item.visible);
     m_undo.append(toJson());
     fromJson(m_redo.takeLast());
+    keepVisibility(visibility);
     touch();
 }
 
@@ -627,6 +653,7 @@ double Takeoff::parseLength(const QString &text, const QString &unit) {
     // marks and fraction characters.
     for (const auto &[from, to] : std::initializer_list<std::pair<QString, QString>>{
              {"’", "'"}, {"′", "'"}, {"‘", "'"}, {"”", "\""}, {"″", "\""}, {"“", "\""},
+             {"–", "-"}, {"—", "-"},
              {"½", " 1/2"}, {"¼", " 1/4"}, {"¾", " 3/4"}, {"⅛", " 1/8"}, {"⅜", " 3/8"}, {"⅝", " 5/8"}, {"⅞", " 7/8"}})
         value.replace(from, to);
     value = plainDecimal(value, unit != "m").trimmed();
@@ -719,7 +746,8 @@ QString Takeoff::toCsv(const QStringList &sheetLabels) const {
 
 bool Takeoff::exportCsv(const QString &path, const QStringList &sheetLabels, QString *error) {
     QSaveFile file(path);
-    const QByteArray csv = toCsv(sheetLabels).toUtf8();
+    // A leading BOM, so Excel on Windows reads the translated headers as UTF-8.
+    const QByteArray csv = QByteArray("\xEF\xBB\xBF") + toCsv(sheetLabels).toUtf8();
     if (!file.open(QIODevice::WriteOnly) || file.write(csv) != csv.size() || !file.commit()) {
         if (error)
             *error = tr("Could not write %1.").arg(path);
@@ -727,6 +755,7 @@ bool Takeoff::exportCsv(const QString &path, const QStringList &sheetLabels, QSt
     }
     if (m_unexported) {
         m_unexported = false;
+        save();
         emit changed();
     }
     return true;
@@ -753,6 +782,9 @@ QJsonObject Takeoff::toJson() const {
                        {"measurements", measurements}, {"scales", scales}};
     if (m_unitsChosen)
         object["units_chosen"] = true;
+    // So quitting and reopening still knows the CSV is behind.
+    if (m_unexported)
+        object["unexported"] = true;
     return object;
 }
 
@@ -765,6 +797,7 @@ void Takeoff::fromJson(const QJsonObject &object) {
     if (units == "imperial" || units == "metric")
         m_units = units;
     m_unitsChosen = object["units_chosen"].toBool();
+    m_unexported = object["unexported"].toBool();
 
     for (const auto &value : object["items"].toArray()) {
         const QJsonObject entry = value.toObject();

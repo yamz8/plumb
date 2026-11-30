@@ -14,6 +14,8 @@ Rectangle {
     signal newRequested()
     signal sheetRequested(int sheet)
     signal scaleRequested()
+    // True while a row's menu is open, so the window's arrow keys don't pan.
+    property bool menuOpen: false
 
     color: "#131316"
 
@@ -75,14 +77,14 @@ Rectangle {
                 color: "#8a8a94"
                 font.pixelSize: 11
                 horizontalAlignment: Text.AlignRight
-                Layout.preferredWidth: 86
+                Layout.preferredWidth: 120
             }
             Label {
                 text: qsTr("All sheets")
                 color: "#8a8a94"
                 font.pixelSize: 11
                 horizontalAlignment: Text.AlignRight
-                Layout.preferredWidth: 86
+                Layout.preferredWidth: 120
             }
             // Over the rows' menu buttons.
             Item { Layout.preferredWidth: 26 }
@@ -216,7 +218,7 @@ Rectangle {
                             font.features: { "tnum": 1 }
                             horizontalAlignment: Text.AlignRight
                             elide: Text.ElideLeft
-                            Layout.preferredWidth: 86
+                            Layout.preferredWidth: 120
                         }
                         Label {
                             text: panel.revision >= 0 ? takeoff.quantityText(row.modelData.id, -1) : ""
@@ -226,7 +228,7 @@ Rectangle {
                             font.features: { "tnum": 1 }
                             horizontalAlignment: Text.AlignRight
                             elide: Text.ElideLeft
-                            Layout.preferredWidth: 86
+                            Layout.preferredWidth: 120
                         }
 
                         ToolButton {
@@ -243,6 +245,7 @@ Rectangle {
 
                             Menu {
                                 id: menu
+                                onVisibleChanged: panel.menuOpen = visible
                                 font.pixelSize: 13
                                 Material.roundedScale: theme.radius
                                 background: Rectangle {
@@ -320,7 +323,7 @@ Rectangle {
                                 font.pixelSize: 12
                                 font.features: { "tnum": 1 }
                                 horizontalAlignment: Text.AlignRight
-                                Layout.preferredWidth: 86
+                                Layout.preferredWidth: 120
                             }
                         }
                     }

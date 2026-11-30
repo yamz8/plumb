@@ -47,6 +47,8 @@ public:
 
     Q_INVOKABLE void openDrawing();
     Q_INVOKABLE bool load(const QUrl &url);
+    // Retries the drawing that asked for a password.
+    Q_INVOKABLE void unlock(const QString &password);
     Q_INVOKABLE void nextSheet() { setSheet(m_sheet + 1); }
     Q_INVOKABLE void previousSheet() { setSheet(m_sheet - 1); }
     Q_INVOKABLE void clearError() { setError({}); }
@@ -65,10 +67,14 @@ signals:
     void documentChanged();
     void sheetChanged();
     void errorChanged();
+    // The drawing just loaded is password protected. The window asks, then
+    // calls unlock().
+    void passwordRequired();
 
 private:
     void setError(const QString &error);
     QString describe(int pdfError) const;
+    bool loadFile(const QUrl &url, const QString &password);
 
     FilePicker *m_picker = nullptr;
 
@@ -79,6 +85,8 @@ private:
     QVector<QSizeF> m_sizes;
 
     QString m_fileName, m_filePath;
+    // The URL of a drawing that refused to open without a password.
+    QUrl m_lockedUrl;
     int m_generation = 0;
     int m_sheet = 0;
     QString m_error;

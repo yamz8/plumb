@@ -65,10 +65,30 @@ QString Backend::describe(int pdfError) const {
 // Loads into a fresh document and swaps it in only once it opened, so a file
 // that fails to load leaves whatever was open on screen.
 bool Backend::load(const QUrl &url) {
+    return loadFile(url, {});
+}
+
+void Backend::unlock(const QString &password) {
+    if (m_lockedUrl.isEmpty() || password.isEmpty())
+        return;
+    loadFile(m_lockedUrl, password);
+}
+
+bool Backend::loadFile(const QUrl &url, const QString &password) {
     const QString path = url.isLocalFile() ? url.toLocalFile() : url.toString();
     const QString name = QFileInfo(path).fileName();
     auto *document = new QPdfDocument(this);
+    if (!password.isEmpty())
+        document->setPassword(password);
     const auto status = document->load(path);
+    if (status == QPdfDocument::Error::IncorrectPassword) {
+        delete document;
+        m_lockedUrl = url;
+        setError(password.isEmpty() ? tr("The PDF is password protected.")
+                                    : tr("That password did not open %1.").arg(name));
+        emit passwordRequired();
+        return false;
+    }
     if (status != QPdfDocument::Error::None) {
         delete document;
         setError(tr("Could not open %1: %2").arg(name, describe(int(status))));
@@ -95,9 +115,12 @@ bool Backend::load(const QUrl &url) {
         m_filePath = QFileInfo(path).absoluteFilePath();
         m_labels = labels;
         m_sizes = sizes;
+        // Bumped under the lock so a render already in flight can see that its
+        // id belongs to the drawing that was just replaced.
+        ++m_generation;
     }
     delete replaced;
-    ++m_generation;
+    m_lockedUrl.clear();
     m_sheet = 0;
     setError({});
     emit documentChanged();
@@ -128,10 +151,12 @@ namespace {
 // Renders the clip of a page drawn at full size. Qt PDF (6.11) scales a
 // clipped render by (width - 1) / width, from QRect::right(); asking for a
 // page that much bigger cancels it, so tiles line up with whole-page renders.
+// Annotations are on by default: revision clouds and stamps are part of the drawing.
 QImage renderClip(QPdfDocument *document, int page, const QSize &full, const QRect &clip) {
-    if (clip == QRect(QPoint(), full) || clip.width() < 2 || clip.height() < 2)
-        return document->render(page, full);
     QPdfDocumentRenderOptions options;
+    options.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+    if (clip == QRect(QPoint(), full) || clip.width() < 2 || clip.height() < 2)
+        return document->render(page, full, options);
     options.setScaledSize(QSize(qRound(full.width() * clip.width() / (clip.width() - 1.0)),
                                 qRound(full.height() * clip.height() / (clip.height() - 1.0))));
     options.setScaledClipRect(clip);
@@ -159,6 +184,9 @@ QImage Backend::render(const QString &id, const QSize &requested) {
     }
 
     QMutexLocker locker(&m_lock);
+    // A render started for the previous drawing must not paint this one.
+    if (parts.at(0).toInt() != m_generation)
+        return {};
     if (sheet < 0 || sheet >= m_sizes.size())
         return {};
     if (full.isEmpty()) {

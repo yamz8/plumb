@@ -87,6 +87,7 @@ Item {
         fitted = true
         flick.contentX = 0
         flick.contentY = 0
+        refreshCursor()
     }
 
     // Zooms keeping the sheet point under (vx, vy) in the viewport still.
@@ -100,6 +101,7 @@ Item {
         fitted = false
         flick.contentX = Math.max(0, Math.min(px * zoom + paper.x - vx, flick.contentWidth - flick.width))
         flick.contentY = Math.max(0, Math.min(py * zoom + paper.y - vy, flick.contentHeight - flick.height))
+        refreshCursor()
     }
 
     // Zooms at the pointer when it's over the sheet, else at the middle.
@@ -113,6 +115,7 @@ Item {
     function pan(dx, dy) {
         flick.contentX = Math.max(0, Math.min(flick.contentX + dx, flick.contentWidth - flick.width))
         flick.contentY = Math.max(0, Math.min(flick.contentY + dy, flick.contentHeight - flick.height))
+        refreshCursor()
     }
 
     // Brings a measurement into view, zoomed so it fills about half of it.
@@ -138,6 +141,8 @@ Item {
 
     // Where a click at (x, y) lands: on a corner of another measurement when
     // it's close, and along 45° steps from the last corner with Shift held.
+    // Shift constrains first, then still snaps, so an orthogonal line can land
+    // on a corner that's already there.
     function placeAt(x, y, modifiers) {
         let p = toSheet(x, y)
         if ((modifiers & Qt.ShiftModifier) && draft.length > 0) {
@@ -145,11 +150,27 @@ Item {
             const dx = p.x - last.x, dy = p.y - last.y
             const length = Math.hypot(dx, dy)
             const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4)
-            return Qt.point(last.x + Math.cos(angle) * length, last.y + Math.sin(angle) * length)
+            p = Qt.point(last.x + Math.cos(angle) * length, last.y + Math.sin(angle) * length)
         }
         if (!(modifiers & Qt.AltModifier))
             p = takeoff.snap(backend.sheet, p, 8 / pixelsPerPoint, -1)
         return p
+    }
+
+    // The gray surround is not the drawing. A click there must not become a corner.
+    function onSheet(x, y) {
+        if (points.width <= 0)
+            return false
+        const p = toSheet(x, y)
+        const slack = 2 / pixelsPerPoint
+        return p.x >= -slack && p.y >= -slack && p.x <= points.width + slack && p.y <= points.height + slack
+    }
+
+    // The pointer stayed still while the sheet moved under it: pan, zoom, fit.
+    function refreshCursor() {
+        if (!pointer.containsMouse)
+            return
+        cursor = placeAt(pointer.mouseX, pointer.mouseY, pointer.pointerModifiers)
     }
 
     // Whether the pointer is on an area's first corner, so a click closes it.
@@ -161,6 +182,8 @@ Item {
     }
 
     function addCorner(x, y, modifiers) {
+        if (!onSheet(x, y))
+            return
         if (tool === "calibrate") {
             const p = placeAt(x, y, modifiers)
             if (draft.length === 0) {
@@ -333,7 +356,11 @@ Item {
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: (event) => {
                 const p = viewer.mapFromItem(flick.contentItem, point.position.x, point.position.y)
-                if (event.pixelDelta.x !== 0 || event.pixelDelta.y !== 0) {
+                // A finger scroll has a phase. A mouse wheel on Wayland also
+                // carries a pixel delta, so that alone cannot mean "trackpad".
+                const finger = event.phase === Qt.ScrollBegin || event.phase === Qt.ScrollUpdate
+                    || event.phase === Qt.ScrollEnd || event.phase === Qt.ScrollMomentum
+                if (finger) {
                     if (event.modifiers & Qt.ControlModifier)
                         viewer.zoomAt(viewer.zoom * Math.pow(1.01, event.pixelDelta.y), p.x, p.y)
                     else
@@ -384,6 +411,7 @@ Item {
         property bool dragging: false
         property bool panning: false
         property bool doubled: false
+        property int pointerModifiers: 0
         // What a press in the select tool caught: a measurement, and which
         // of its corners.
         property int grabbed: -1
@@ -425,6 +453,7 @@ Item {
         }
 
         onPositionChanged: (mouse) => {
+            pointerModifiers = mouse.modifiers
             viewer.cursor = viewer.placeAt(mouse.x, mouse.y, mouse.modifiers)
             viewer.cursorOnSheet = true
             if (!pressed) {
@@ -510,22 +539,27 @@ Item {
                 return
             const list = m.points
             const segments = m.kind === "area" ? list.length : list.length - 1
-            let best = -1, nearest = 8 / viewer.pixelsPerPoint
+            let best = -1, nearest = 8 / viewer.pixelsPerPoint, at = p
             for (let i = 0; i < segments; ++i) {
                 const a = list[i], b = list[(i + 1) % list.length]
                 const abx = b.x - a.x, aby = b.y - a.y
                 const length = abx * abx + aby * aby
                 const t = length > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / length)) : 0
-                const d = Math.hypot(p.x - (a.x + t * abx), p.y - (a.y + t * aby))
+                const on = Qt.point(a.x + t * abx, a.y + t * aby)
+                // On a corner already: that's a reshape, not a new bend.
+                if (Math.hypot(on.x - a.x, on.y - a.y) < 0.5 || Math.hypot(on.x - b.x, on.y - b.y) < 0.5)
+                    continue
+                const d = Math.hypot(p.x - on.x, p.y - on.y)
                 if (d <= nearest) {
                     nearest = d
                     best = i
+                    at = on
                 }
             }
             if (best < 0)
                 return
             const next = list.slice()
-            next.splice(best + 1, 0, p)
+            next.splice(best + 1, 0, at)
             takeoff.setPoints(id, next)
         }
 
@@ -534,7 +568,8 @@ Item {
             const m = takeoff.measurement(id)
             const next = m.points.slice()
             next.splice(vertex, 1)
-            takeoff.setPoints(id, next)
+            if (!takeoff.setPoints(id, next))
+                backend.reportError(qsTr("A line needs two corners, and an area needs three."))
         }
     }
 
